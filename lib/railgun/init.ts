@@ -13,7 +13,8 @@ const loadedProviders = new Set<NetworkName>();
 
 // ── artifact store (caches WASM proof files in IndexedDB via level-js) ────
 function createArtifactStore(): ArtifactStore {
-  const db = new LevelDB("incogpay-artifacts");
+  // DB name bumped to v2 to abandon data corrupted by the v1 serialize bug.
+  const db = new LevelDB("incogpay-artifacts-v2");
 
   // level-js requires an explicit open() before put/get — without it, the
   // internal IndexedDB handle (this.idb) is undefined and operations throw
@@ -25,26 +26,27 @@ function createArtifactStore(): ArtifactStore {
     });
   });
 
-  // Do NOT use level-js { asBuffer: true } — it corrupts binary data.
-  // IndexedDB returns Uint8Array for binary values.  level-js checks
-  // Buffer.isBuffer(value), which is false for native Uint8Array in the
-  // browser, so it falls through to Buffer.from(String(value)) which
-  // turns the bytes into their comma-separated ASCII representation.
-  // Instead we retrieve the raw value and convert it ourselves.
+  // level-js serialization bug:
+  //   _serializeValue calls serialize(value, true) which does:
+  //     Buffer.isBuffer(data) ? data : str2bin(String(data))
+  //   For plain Uint8Array, Buffer.isBuffer() returns false, so it falls
+  //   through to String(uint8array) → "0,97,115,109,..." (comma-separated
+  //   bytes as ASCII).  This corrupts binary data on WRITE.
+  //
+  // Fix: convert Uint8Array to Buffer before put() so Buffer.isBuffer()
+  // passes and the raw bytes are preserved.  Use asBuffer:true on get()
+  // since the deserialize read path handles Uint8Array correctly via
+  // instanceof checks (the bug was only on the write path's isBuffer check).
+
   const get = async (path: string): Promise<string | Buffer | null> => {
     try {
       await dbReady;
-      const raw = await new Promise<unknown>((resolve, reject) => {
-        db.get(path, { asBuffer: false }, (err: Error | undefined, value: unknown) => {
+      return await new Promise<Buffer>((resolve, reject) => {
+        db.get(path, { asBuffer: true }, (err: Error | undefined, value: Buffer) => {
           if (err) reject(err);
           else resolve(value);
         });
       });
-      if (raw instanceof ArrayBuffer) return Buffer.from(raw);
-      if (raw instanceof Uint8Array) return Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
-      if (Buffer.isBuffer(raw)) return raw;
-      if (typeof raw === "string") return raw;
-      return null;
     } catch {
       return null;
     }
@@ -52,8 +54,13 @@ function createArtifactStore(): ArtifactStore {
 
   const store = async (_dir: string, path: string, item: string | Uint8Array): Promise<void> => {
     await dbReady;
+    // Wrap plain Uint8Array as Buffer so level-js _serializeValue's
+    // Buffer.isBuffer() check passes and preserves the raw bytes.
+    const value = item instanceof Uint8Array && !Buffer.isBuffer(item)
+      ? Buffer.from(item.buffer, item.byteOffset, item.byteLength)
+      : item;
     await new Promise<void>((resolve, reject) => {
-      db.put(path, item, (err: Error | undefined) => {
+      db.put(path, value, (err: Error | undefined) => {
         if (err) reject(err);
         else resolve();
       });
@@ -64,7 +71,7 @@ function createArtifactStore(): ArtifactStore {
     try {
       await dbReady;
       await new Promise<unknown>((resolve, reject) => {
-        db.get(path, { asBuffer: false }, (err: Error | undefined, value: unknown) => {
+        db.get(path, (err: Error | undefined, value: unknown) => {
           if (err) reject(err);
           else resolve(value);
         });
@@ -161,6 +168,18 @@ export async function ensureProvider(networkName: NetworkName): Promise<void> {
 
 async function doInit(): Promise<void> {
   const db = new LevelDB("incogpay-engine");
+
+  // Explicitly open the engine DB before passing to startRailgunEngine.
+  // level-js requires open() before any operation — without it, the internal
+  // IDB handle is undefined and PPOI's getIndexedDBStore() crashes with
+  // "Cannot read properties of undefined (reading 'transaction')".
+  await new Promise<void>((resolve, reject) => {
+    db.open((err: Error | undefined) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+
   const artifactStore = createArtifactStore();
 
   await startRailgunEngine(

@@ -283,9 +283,10 @@ function SendPageInner() {
   const [checkingBalances, setCheckingBalances] = useState(false);
 
   // ── send state (declared early so persist effect can reference them)
-  const [sendSubLabel, setSendSubLabel] = useState<"proving" | "broadcasting">("proving");
+  const [sendSubLabel, setSendSubLabel] = useState<"syncing" | "searching" | "proving" | "broadcasting">("syncing");
   const [sendAmount, setSendAmount] = useState("");
   const [proofProgress, setProofProgress] = useState(0);
+  const [usedBroadcaster, setUsedBroadcaster] = useState(false);
 
   // ── restore persisted send flow on mount
   useEffect(() => {
@@ -468,6 +469,8 @@ function SendPageInner() {
   const sendMutation = useMutation({
     mutationFn: async () => {
       if (!intent) throw new Error("No intent");
+      setSendSubLabel("syncing");
+      setProofProgress(0);
 
       const wallet = getCachedWallet();
       if (!wallet) throw new Error("RAILGUN wallet not initialized");
@@ -484,13 +487,15 @@ function SendPageInner() {
         tokenInfo.address,
         amount,
         recipient,
-        (phase, pct) => {
-          if (phase.includes("proof")) {
+        (progressPhase, pct) => {
+          if (progressPhase.includes("Syncing") || progressPhase.includes("Waiting for balance")) {
+            setSendSubLabel("syncing");
+          } else if (progressPhase.includes("relayer") || progressPhase.includes("Searching")) {
+            setSendSubLabel("searching");
+          } else if (progressPhase.includes("proof")) {
             setSendSubLabel("proving");
             setProofProgress(pct ?? 0);
-          } else if (phase.includes("Broadcasting") || phase.includes("relayer")) {
-            setSendSubLabel("broadcasting");
-          } else if (phase.includes("Sign in wallet")) {
+          } else if (progressPhase.includes("Sign in wallet") || progressPhase.includes("Sending") || progressPhase.includes("Preparing")) {
             setSendSubLabel("broadcasting");
           }
         },
@@ -498,6 +503,7 @@ function SendPageInner() {
 
       // Self-relay: no broadcaster found, user's wallet submits the tx directly
       if (result.selfRelayTx) {
+        setUsedBroadcaster(false);
         setSendSubLabel("broadcasting");
         const hash = await sendTransactionAsync({
           to: result.selfRelayTx.to as `0x${string}`,
@@ -507,6 +513,8 @@ function SendPageInner() {
         return { txHash: hash };
       }
 
+      // Broadcaster path: tx was already submitted via relayer
+      setUsedBroadcaster(true);
       return result;
     },
     onSuccess: () => {
@@ -539,9 +547,13 @@ function SendPageInner() {
       : "Deposit into pool";
 
   const sendButtonLabel = sendMutation.isPending
-    ? sendSubLabel === "proving"
-      ? "Generating ZK proof…"
-      : "Broadcasting…"
+    ? sendSubLabel === "syncing"
+      ? "Syncing balances…"
+      : sendSubLabel === "searching"
+        ? "Finding relayer…"
+        : sendSubLabel === "proving"
+          ? "Generating ZK proof…"
+          : "Broadcasting…"
     : sendMutation.isSuccess
       ? "Sent"
       : sendMutation.isError
@@ -1081,7 +1093,7 @@ function SendPageInner() {
                           className="text-emerald-400 mt-0.5 shrink-0"
                         />
                         <p className="text-xs text-zinc-500">
-                          Recipient sees funds from the RAILGUN relayer — not your wallet.
+                          Transaction is shielded via RAILGUN zero-knowledge proofs.
                         </p>
                       </div>
                       {sendMutation.isError && (
@@ -1100,8 +1112,9 @@ function SendPageInner() {
               {phase === "done" && (
                 <div className="flex flex-col items-center justify-center h-full text-center py-6">
                   <p className="text-sm text-zinc-400 max-w-xs">
-                    Funds sent privately. Recipient's on-chain view shows only the RAILGUN relayer
-                    address.
+                    {usedBroadcaster
+                      ? "Funds sent privately via RAILGUN relayer. Your wallet address is not visible on-chain."
+                      : "Funds sent via self-relay. Your wallet address is visible as the sender on-chain."}
                   </p>
                 </div>
               )}
@@ -1229,9 +1242,15 @@ function SendPageInner() {
                       {sendMutation.isPending && <CircleNotch size={13} className="animate-spin" />}
                       {sendButtonLabel}
                     </button>
-                    {sendMutation.isPending && sendSubLabel === "proving" && (
+                    {sendMutation.isPending && (
                       <p className="text-center text-[11px] text-zinc-600 mt-1.5">
-                        Generating ZK proof… {proofProgress}%
+                        {sendSubLabel === "syncing"
+                          ? "Waiting for shielded balance to become spendable…"
+                          : sendSubLabel === "searching"
+                            ? "Searching for a private relayer on the network…"
+                            : sendSubLabel === "proving"
+                              ? `Generating ZK proof… ${proofProgress}%`
+                              : "Submitting transaction…"}
                       </p>
                     )}
                   </>
